@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+#:  * `pick-upgrade`
+#:
+#:  Interactively pick outdated formulae and casks and upgrade them.
+#:
+#:  Runs `brew update`, then lists everything `brew outdated` reports. The left
+#:  pane is the list and the right pane shows `brew info` for the item under the
+#:  cursor. Select items with <Space> or <Tab> and press <Enter> to run
+#:  `brew upgrade` on them. Press <q> or <Esc> to quit without upgrading.
+#:
+#:  Requires `fzf` and `jq`.
+#
+# brew pick-upgrade — pick outdated formulae / casks and upgrade them
+#
+#   Left pane  : list of outdated formulae / casks (select with Space/Tab)
+#   Right pane : `brew info` for the item under the cursor
+#   Enter      : run `brew upgrade` on the selected items
+set -euo pipefail
+
+if (($#)); then
+  echo "Usage: brew pick-upgrade" >&2
+  echo "See 'brew help pick-upgrade' for details." >&2
+  exit 1
+fi
+
+BREW=${HOMEBREW_BREW_FILE:-brew}
+export BREW
+
+for cmd in fzf jq; do
+  command -v "$cmd" >/dev/null || {
+    echo "brew pick-upgrade: $cmd is required (brew install $cmd)" >&2
+    exit 1
+  }
+done
+
+# 1. Fetch the latest outdated information
+echo "==> brew update" >&2
+"$BREW" update --quiet >&2
+export HOMEBREW_NO_AUTO_UPDATE=1   # don't auto-update again in later brew calls
+
+# One line = type \t name \t display columns...
+list=$("$BREW" outdated --json=v2 | jq -r '
+  def row($type):
+    [ $type, .name, .name,
+      (.installed_versions | join(",")), "→", .current_version,
+      (if .pinned then "pinned" elif $type == "cask" then "cask" else "" end) ];
+  (.formulae[] | row("formula")), (.casks[] | row("cask"))
+  | @tsv')
+
+if [[ -z $list ]]; then
+  echo "Nothing is outdated."
+  exit 0
+fi
+# Align only the display columns; keep the leading type \t name as hidden fzf fields
+display=$(cut -f3- <<<"$list" | column -t -s $'\t')
+list=$(paste <(cut -f1,2 <<<"$list") <(printf '%s\n' "$display"))
+
+# 2. Cache of brew info output (for the right pane)
+cache=$(mktemp -d "${TMPDIR:-/tmp}/brew-pick-upgrade.XXXXXX")
+export BPU_CACHE=$cache
+
+# info <formula|cask> <name> [quiet]
+# Write one item's brew info to the cache and print it (used by preview and prefetch)
+info() {
+  local f="$BPU_CACHE/$1_${2//\//_}"
+  if [[ ! -s $f ]]; then
+    HOMEBREW_COLOR=1 "$BREW" info "--$1" "$2" >"$f.$$" 2>&1 || true
+    mv -f "$f.$$" "$f"
+  fi
+  [[ ${3:-} == quiet ]] || cat "$f"
+}
+export -f info
+
+# Prefetch brew info for every item in the background so cursor moves feel instant
+(
+  while IFS=$'\t' read -r type name _; do info "$type" "$name" quiet; done <<<"$list"
+) &
+prefetch=$!
+trap 'kill "$prefetch" 2>/dev/null || true; rm -rf "$cache"' EXIT
+
+# 3. Two-pane selection screen
+#   --no-input : no search field (just a plain list)
+#   --no-mouse : prevent click / double-click (= accept) from starting an upgrade
+header='Space/Tab: select  a: select all  d: deselect all  Enter: upgrade  q/Esc: quit'
+# $FZF_SELECT_COUNT is expanded by fzf's shell when the key is pressed, not here.
+# shellcheck disable=SC2016
+selected=$(
+  printf '%s\n' "$list" | SHELL=bash fzf \
+    --no-input \
+    --no-mouse \
+    --no-sort \
+    --multi \
+    --layout=reverse \
+    --delimiter=$'\t' \
+    --with-nth=3.. \
+    --marker='✔ ' \
+    --header="$header" \
+    --preview='info {1} {2}' \
+    --preview-window='right,60%,wrap,<120(down,60%,wrap)' \
+    --bind='space:toggle,j:down,k:up,a:select-all,d:deselect-all,q:abort' \
+    --bind='enter:transform:[[ $FZF_SELECT_COUNT -gt 0 ]] && echo accept || echo "change-header(⚠ Select with Space/Tab, then press Enter  |  '"$header"')"'
+) || exit 0   # q / Esc / Ctrl-C: exit without doing anything
+
+# 4. Upgrade (formulae and casks separately, so same-named ones aren't mixed up)
+kill "$prefetch" 2>/dev/null || true
+formulae=()
+casks=()
+while IFS=$'\t' read -r type name _; do
+  if [[ $type == cask ]]; then casks+=("$name"); else formulae+=("$name"); fi
+done <<<"$selected"
+
+status=0
+if ((${#formulae[@]})); then
+  echo "==> brew upgrade --formula ${formulae[*]}" >&2
+  "$BREW" upgrade --formula "${formulae[@]}" || status=$?
+fi
+if ((${#casks[@]})); then
+  echo "==> brew upgrade --cask ${casks[*]}" >&2
+  "$BREW" upgrade --cask "${casks[@]}" || status=$?
+fi
+exit "$status"
